@@ -17,6 +17,45 @@ python3 -m pip install --upgrade 'yt-dlp[default]'
 Subtitle conversion may also require the ffmpeg executable. The script does not
 download video or audio.
 
+## Transcription interface
+
+The processing functions are `get_video_transcript()` for one video and
+`process_videos()` for a batch. Their previous names were
+`summarize_youtube_video()` and `run_summarization_for_multiple_videos()`;
+Python callers should use the new names and remove the `api_choice` and `model`
+arguments. No compatibility aliases are provided.
+
+The unused `--api` and `--model` CLI options have been removed. Commands using
+those options must omit them; normal transcript-download commands keep the same
+syntax. The script prepares transcripts for summarization in another tool.
+
+## Transcript filenames and overwriting
+
+Saved filenames include the video ID and actual selected subtitle language:
+
+```text
+Example title [0Aw_GVpwwZQ].en-orig_transcript.txt
+```
+
+Videos sharing a title have different IDs, and different caption languages produce
+separate files. yt-dlp handles sanitizing the title in the subtitle filename.
+Metadata without a valid video ID is rejected before downloading captions.
+
+An existing destination is preserved by default. The video is reported as a
+failure with guidance, batch processing continues, and the CLI returns status 1
+if any video fails. Exclusive file creation also prevents two simultaneous runs
+from silently overwriting the same destination. To replace a transcript explicitly:
+
+```bash
+python3 get_yt_video_transcription.py 'VIDEO_URL' --overwrite
+```
+
+Python callers can pass `overwrite=True` to `get_video_transcript()`. This option
+only affects transcript files; `--no-save` writes nothing even with `--overwrite`.
+Previously saved files with the old naming scheme remain untouched. Repeated
+runs still download and process captions before detecting an existing transcript;
+this is not a cache. Atomic writes on interruption remain a separate improvement.
+
 ## Subtitle selection and HTTP 429
 
 The downloader extracts metadata once, selects one caption track, then reuses

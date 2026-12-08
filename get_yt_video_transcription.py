@@ -101,6 +101,8 @@ def download_subtitles(video_url, output_dir="temp", lang="en", *,
             info = json.loads(result.stdout)
             if not isinstance(info, dict) or info.get("_type", "video") != "video":
                 raise ValueError("Oczekiwano metadanych jednego filmu")
+            if not isinstance(info.get("id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]+", info["id"]):
+                raise ValueError("Brak prawidłowego identyfikatora filmu")
         except (ValueError, TypeError) as e:
             raise TranscriptError(f"Nieprawidłowe metadane JSON z yt-dlp: {e}") from e
         selected_lang, source, translated = select_subtitle_track(info, lang, allow_translated_subs)
@@ -116,7 +118,7 @@ def download_subtitles(video_url, output_dir="temp", lang="en", *,
             "--sub-langs", re.escape(selected_lang),
             "--sleep-subtitles", str(delay),
             "--sub-format", "srt/best", "--convert-subs", "srt",
-            "-o", str(Path(download_dir) / "%(title)s.%(ext)s"),
+            "-o", str(Path(download_dir) / "%(title)s [%(id)s].%(ext)s"),
         ])
 
         srt_files = list(Path(download_dir).glob("*.srt"))
@@ -192,29 +194,21 @@ def srt_to_text(srt_file):
     return final_text
 
 
-def summarize_youtube_video(video_url, api_choice="ollama", model=None, save_output=True, lang="en", output_dir="temp", *, allow_translated_subs=False, cookies=None):
-    """
-    Główna funkcja - pobiera, konwertuje i streszcza wideo.
-    
+def get_video_transcript(video_url, save_output=True, lang="en", output_dir="temp", *,
+                         allow_translated_subs=False, cookies=None, overwrite=False):
+    """Pobiera napisy, konwertuje je do tekstu i opcjonalnie zapisuje transkrypcję.
+
     Args:
-        video_url: link do wideo YouTube
-        api_choice: "ollama", "openai", "anthropic" lub "gemini"
-        model: nazwa modelu (None = domyślny dla wybranego API)
-        save_output: czy zapisać wyniki do plików
+        video_url: link do filmu YouTube.
+        save_output: czy zapisać transkrypcję do pliku.
+        lang: kod języka napisów.
+        output_dir: katalog na plik transkrypcji.
+        allow_translated_subs: czy dopuścić automatycznie tłumaczone napisy.
+        cookies: opcjonalna ścieżka do pliku cookies dla yt-dlp.
+        overwrite: czy zastąpić istniejący plik transkrypcji (domyślnie: nie).
     """
-    # Domyślne modele
-    if model is None:
-        default_models = {
-            "ollama": "llama3.2",
-            "openai": "gpt-4o-mini",
-            "anthropic": "claude-3-5-sonnet-20241022",
-            "gemini": "gemini-pro"
-        }
-        model = default_models.get(api_choice, "llama3.2")
-    
-    print(f"=== YouTube Video Summarizer ===")
+    print("=== YouTube Transcript Downloader ===")
     print(f"URL: {video_url}")
-    #print(f"LLM: {api_choice} ({model})")
     print("=" * 40)
     
     # Każde pobranie ma własny katalog, usuwany także w razie błędu.
@@ -229,8 +223,15 @@ def summarize_youtube_video(video_url, api_choice="ollama", model=None, save_out
         if save_output:
             subtitle_path = Path(srt_file)
             text_file = Path(output_dir) / f"{subtitle_path.stem}_transcript.txt"
-            with open(text_file, 'w', encoding='utf-8') as f:
-                f.write(text)
+            try:
+                # Tryb x chroni plik także przy równoczesnych zapisach.
+                with open(text_file, 'w' if overwrite else 'x', encoding='utf-8') as f:
+                    f.write(text)
+            except FileExistsError as e:
+                raise TranscriptError(
+                    f"Plik transkrypcji już istnieje: {text_file}. "
+                    "Użyj --overwrite, aby go zastąpić, lub wybierz inny katalog --output."
+                ) from e
             print(f"Transkrypcja zapisana: {text_file}")
 
         return {
@@ -246,6 +247,8 @@ def parse_args(argv=None):
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Przykłady użycia:
+  python3 get_yt_video_transcription.py 'https://www.youtube.com/watch?v=VIDEO_ID'
+  python3 get_yt_video_transcription.py --file urls.txt --lang pl --output transcripts
         """
     )
     
@@ -268,21 +271,15 @@ Przykłady użycia:
     )
     
     parser.add_argument(
-        "--api",
-        choices=["ollama", "openai", "anthropic", "gemini"],
-        default="ollama",
-        help="Wybór API do generowania streszczenia (domyślnie: ollama)"
+        "--overwrite",
+        action="store_true",
+        help="Zastąp istniejący plik transkrypcji (domyślnie: zgłoś błąd)"
     )
-    
-    parser.add_argument(
-        "--model",
-        help="Nazwa modelu do użycia (domyślnie: zależy od wybranego API)"
-    )
-    
+
     parser.add_argument(
         "--no-save",
         action="store_true",
-        help="Nie zapisuj wyników do plików"
+        help="Nie zapisuj transkrypcji do pliku"
     )
     
     parser.add_argument(
@@ -312,7 +309,7 @@ def read_urls_from_file(file_path: str):
     return urls
 
 
-def run_summarization_for_multiple_videos(urls, args):
+def process_videos(urls, args):
     total = len(urls)
     results = []
     
@@ -322,15 +319,14 @@ def run_summarization_for_multiple_videos(urls, args):
         print(f"{'='*60}")
         
         try:
-            result = summarize_youtube_video(
+            result = get_video_transcript(
                 video_url=url,
-                api_choice=args.api,
-                model=args.model,
                 save_output=not args.no_save,
                 lang=args.lang,
                 output_dir=args.output,
                 allow_translated_subs=args.allow_translated_subs,
-                cookies=args.cookies
+                cookies=args.cookies,
+                overwrite=args.overwrite
             )
             if not result or not result.get("transcript", "").strip():
                 raise TranscriptError("Przetwarzanie nie zwróciło transkrypcji.")
@@ -354,7 +350,7 @@ def main(argv=None):
         print("Błąd: Nie podano żadnych URL-i!", file=sys.stderr)
         return 1
 
-    results = run_summarization_for_multiple_videos(urls, args)
+    results = process_videos(urls, args)
     errors = [r for r in results if r['status'] == 'error']
 
     print(f"\n{'='*60}")

@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import re
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -34,8 +35,13 @@ class DownloadIsolationTests(unittest.TestCase):
     def write_subtitle(command, **kwargs):
         if '--dump-single-json' in command:
             return DownloadIsolationTests.metadata_result(command)
+        info = json.loads(Path(command[command.index('--load-info-json') + 1]).read_text(encoding='utf-8'))
+        pattern = command[command.index('--sub-langs') + 1]
+        tracks = {**(info.get('subtitles') or {}), **(info.get('automatic_captions') or {})}
+        selected_lang = next(code for code in tracks if re.fullmatch(pattern, code))
         template = command[command.index('-o') + 1]
-        destination = Path(template.replace('%(title)s', 'current').replace('%(ext)s', 'en.srt'))
+        destination = Path(template.replace('%(title)s', info.get('title', 'current'))
+                           .replace('%(id)s', info['id']).replace('%(ext)s', f'{selected_lang}.srt'))
         destination.write_text('1\n00:00:00,000 --> 00:00:01,000\nCurrent video\n', encoding='utf-8')
         return subprocess.CompletedProcess(command, 0)
 
@@ -62,9 +68,9 @@ class DownloadIsolationTests(unittest.TestCase):
 
     def test_transcript_saved_outside_temporary_directory(self):
         with patch.object(script.subprocess, 'run', side_effect=self.write_subtitle):
-            result = script.summarize_youtube_video('video', output_dir=self.output)
+            result = script.get_video_transcript('video', output_dir=self.output)
         self.assertEqual(result['transcript'], 'Current video')
-        transcript = self.output / 'current.en_transcript.txt'
+        transcript = self.output / 'current [test].en_transcript.txt'
         self.assertEqual(transcript.read_text(), 'Current video')
         self.assertEqual(list(self.output.iterdir()), [transcript])
 
@@ -72,7 +78,7 @@ class DownloadIsolationTests(unittest.TestCase):
         with patch.object(script.subprocess, 'run', side_effect=self.write_subtitle):
             with patch.object(script, 'srt_to_text', side_effect=ValueError('invalid captions')):
                 with self.assertRaisesRegex(ValueError, 'invalid captions'):
-                    script.summarize_youtube_video('video', output_dir=self.output)
+                    script.get_video_transcript('video', output_dir=self.output)
         self.assertEqual(list(self.output.iterdir()), [])
 
     def test_failed_download_cleans_up_partial_files(self):
@@ -122,13 +128,13 @@ class DownloadIsolationTests(unittest.TestCase):
         with patch.object(script.subprocess, 'run', side_effect=self.write_subtitle):
             with patch.object(script, 'srt_to_text', return_value='  '):
                 with self.assertRaisesRegex(script.TranscriptError, 'pusta'):
-                    script.summarize_youtube_video('video', output_dir=self.output)
+                    script.get_video_transcript('video', output_dir=self.output)
         self.assertEqual(list(self.output.iterdir()), [])
 
     def test_mixed_batch_continues_and_cli_returns_failure(self):
         urls = self.output / 'urls.txt'
         urls.write_text('bad\ngood\n', encoding='utf-8')
-        with patch.object(script, 'summarize_youtube_video', side_effect=[
+        with patch.object(script, 'get_video_transcript', side_effect=[
             script.TranscriptError('Video unavailable'), {'transcript': 'Good transcript'}
         ]) as process:
             stdout = io.StringIO()
@@ -141,7 +147,7 @@ class DownloadIsolationTests(unittest.TestCase):
         self.assertIn('bad: Video unavailable', self.stderr.getvalue())
 
     def test_none_result_is_failure(self):
-        with patch.object(script, 'summarize_youtube_video', return_value=None):
+        with patch.object(script, 'get_video_transcript', return_value=None):
             self.assertEqual(script.main(['video']), 1)
         self.assertIn('nie zwróciło transkrypcji', self.stderr.getvalue())
 
@@ -162,11 +168,11 @@ class DownloadIsolationTests(unittest.TestCase):
         self.assertIn('Nie podano żadnych URL-i', self.stderr.getvalue())
 
     def test_save_failure_is_reported_and_temporary_files_are_cleaned(self):
-        destination = self.output / 'current.en_transcript.txt'
+        destination = self.output / 'current [test].en_transcript.txt'
         destination.mkdir()
         with patch.object(script.subprocess, 'run', side_effect=self.write_subtitle):
             self.assertEqual(script.main(['video', '-o', str(self.output)]), 1)
-        self.assertIn('current.en_transcript.txt', self.stderr.getvalue())
+        self.assertIn('current [test].en_transcript.txt', self.stderr.getvalue())
         self.assertEqual(list(self.output.iterdir()), [destination])
 
 
@@ -205,7 +211,7 @@ class DownloadIsolationTests(unittest.TestCase):
 
     def test_live_command_reuses_metadata_and_paces_native_download(self):
         with patch.object(script.subprocess, 'run', side_effect=self.write_subtitle) as run:
-            script.summarize_youtube_video('video', output_dir=self.output)
+            script.get_video_transcript('video', output_dir=self.output)
         self.assertEqual(run.call_count, 2)
         extract = run.call_args_list[0].args[0]
         download = run.call_args_list[1].args[0]
@@ -221,7 +227,9 @@ class DownloadIsolationTests(unittest.TestCase):
             self.assertEqual(command[command.index('--sleep-requests') + 1], '1')
 
     def test_translation_cli_uses_long_delay_and_explicit_cookies(self):
-        info = {"automatic_captions": {"en": [{"url": "https://example.test/sub?lang=fr&tlang=en"}]}}
+        info = {"id": "test", "title": "current", "automatic_captions": {
+            "en": [{"url": "https://example.test/sub?lang=fr&tlang=en"}]
+        }}
         def run(command, **kwargs):
             if '--dump-single-json' in command:
                 return subprocess.CompletedProcess(command, 0, stdout=json.dumps(info))
@@ -251,6 +259,105 @@ class DownloadIsolationTests(unittest.TestCase):
             with self.assertRaisesRegex(script.TranscriptError, 'JSON'):
                 with script.download_subtitles('video', self.output):
                     self.fail('Expected invalid metadata failure')
+        self.assertEqual(list(self.output.iterdir()), [])
+
+
+    def test_same_title_different_video_ids_create_separate_transcripts(self):
+        def download(command, **kwargs):
+            if '--dump-single-json' in command:
+                info = json.loads(self.metadata_result(command).stdout)
+                info['id'] = command[-1]
+                return subprocess.CompletedProcess(command, 0, stdout=json.dumps(info))
+            return self.write_subtitle(command)
+        with patch.object(script.subprocess, 'run', side_effect=download):
+            script.get_video_transcript('first-video', output_dir=self.output)
+            script.get_video_transcript('second-video', output_dir=self.output)
+        self.assertEqual({p.name for p in self.output.iterdir()}, {
+            'current [first-video].en_transcript.txt',
+            'current [second-video].en_transcript.txt',
+        })
+        for path in self.output.iterdir():
+            self.assertEqual(path.read_text(encoding='utf-8'), 'Current video')
+
+    def test_filename_uses_selected_language_and_keeps_languages_separate(self):
+        info = {"id": "test", "title": "current", "automatic_captions": {
+            'en-US-orig': [{"url": "https://example.test/sub?lang=en-US"}],
+            'pl-orig': [{"url": "https://example.test/sub?lang=pl"}],
+        }}
+        def download(command, **kwargs):
+            if '--dump-single-json' in command:
+                return subprocess.CompletedProcess(command, 0, stdout=json.dumps(info))
+            return self.write_subtitle(command)
+        with patch.object(script.subprocess, 'run', side_effect=download):
+            script.get_video_transcript('video', lang='en', output_dir=self.output)
+            script.get_video_transcript('video', lang='pl', output_dir=self.output)
+        self.assertEqual({p.name for p in self.output.iterdir()}, {
+            'current [test].en-US-orig_transcript.txt',
+            'current [test].pl-orig_transcript.txt',
+        })
+
+    def test_existing_transcript_is_preserved_and_cli_reports_collision(self):
+        existing = self.output / 'current [test].en_transcript.txt'
+        original = 'Previous transcript: zażółć\n'.encode('utf-8')
+        existing.write_bytes(original)
+        with patch.object(script.subprocess, 'run', side_effect=self.write_subtitle):
+            self.assertEqual(script.main(['video', '-o', str(self.output)]), 1)
+        self.assertEqual(existing.read_bytes(), original)
+        self.assertIn('--overwrite', self.stderr.getvalue())
+        self.assertIn(str(existing), self.stderr.getvalue())
+        self.assertEqual(list(self.output.iterdir()), [existing])
+
+    def test_explicit_overwrite_replaces_existing_transcript(self):
+        existing = self.output / 'current [test].en_transcript.txt'
+        existing.write_text('Previous transcript', encoding='utf-8')
+        with patch.object(script.subprocess, 'run', side_effect=self.write_subtitle):
+            self.assertEqual(script.main(['video', '-o', str(self.output), '--overwrite']), 0)
+        self.assertEqual(existing.read_text(encoding='utf-8'), 'Current video')
+        self.assertEqual(list(self.output.iterdir()), [existing])
+        self.assertEqual(self.stderr.getvalue(), '')
+
+    def test_no_save_preserves_existing_file_even_with_overwrite(self):
+        existing = self.output / 'current [test].en_transcript.txt'
+        existing.write_text('Previous transcript', encoding='utf-8')
+        with patch.object(script.subprocess, 'run', side_effect=self.write_subtitle):
+            self.assertEqual(script.main(['video', '-o', str(self.output), '--no-save', '--overwrite']), 0)
+        self.assertEqual(existing.read_text(encoding='utf-8'), 'Previous transcript')
+        self.assertEqual(list(self.output.iterdir()), [existing])
+
+    def test_concurrent_saves_only_allow_one_writer(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        ready = Barrier(2)
+        convert = script.srt_to_text
+        def convert_together(path):
+            text = convert(path)
+            ready.wait(timeout=5)
+            return text
+        def save():
+            try:
+                script.get_video_transcript('video', output_dir=self.output)
+                return 'saved'
+            except script.TranscriptError as error:
+                self.assertIn('--overwrite', str(error))
+                return 'collision'
+        with patch.object(script.subprocess, 'run', side_effect=self.write_subtitle):
+            with patch.object(script, 'srt_to_text', side_effect=convert_together):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    outcomes = list(pool.map(lambda _: save(), range(2)))
+        self.assertCountEqual(outcomes, ['saved', 'collision'])
+        existing = self.output / 'current [test].en_transcript.txt'
+        self.assertEqual(existing.read_text(encoding='utf-8'), 'Current video')
+        self.assertEqual(list(self.output.iterdir()), [existing])
+
+    def test_missing_video_id_fails_before_download(self):
+        info = json.loads(self.metadata_result(['yt-dlp']).stdout)
+        del info['id']
+        result = subprocess.CompletedProcess(['yt-dlp'], 0, stdout=json.dumps(info))
+        with patch.object(script.subprocess, 'run', return_value=result) as process:
+            with self.assertRaisesRegex(script.TranscriptError, 'identyfikatora filmu'):
+                script.get_video_transcript('video', output_dir=self.output)
+        self.assertEqual(process.call_count, 1)
         self.assertEqual(list(self.output.iterdir()), [])
 
 
